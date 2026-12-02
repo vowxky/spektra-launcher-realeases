@@ -23,11 +23,6 @@ const systems: { key: System; name: string; icon: string }[] = [
 const formats: { key: Format; name: string; description: string }[] = [
   { key: 'appimage', name: 'AppImage', description: 'Archivo portátil' },
   { key: 'deb', name: 'DEB', description: 'Debian y Ubuntu' },
-  {
-    key: 'rpm',
-    name: 'RPM',
-    description: 'Fedora y distribuciones compatibles',
-  },
 ];
 const asset = (name: string) => `${import.meta.env.BASE_URL}assets/${name}`;
 

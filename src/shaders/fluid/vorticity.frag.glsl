@@ -12,8 +12,8 @@ void main() {
   float rotation = texture2D(curl, vUv).r;
   vec2 gradient = vec2(right - left, top - bottom);
   gradient /= max(length(gradient), 0.0001);
-  vec2 confinement = vec2(gradient.y, -gradient.x) * rotation * 32.0;
+  vec2 confinement = vec2(gradient.y, -gradient.x) * rotation * 5.0;
   vec2 flow = texture2D(velocity, vUv).rg + delta * confinement;
-  flow *= min(1.0, 2.5 / max(length(flow), 0.0001));
+  flow *= min(1.0, 1.2 / max(length(flow), 0.0001));
   gl_FragColor = vec4(flow, 0.0, 1.0);
 }

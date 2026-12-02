@@ -18,35 +18,44 @@ type BufferPair = {
 export function createFluidSimulation(renderer: THREE.WebGLRenderer) {
   if (!renderer.extensions.has('EXT_color_buffer_float')) return null;
 
-  const target = () => new THREE.WebGLRenderTarget(1, 1, {
+  const target = (format: THREE.PixelFormat = THREE.RGBAFormat) => new THREE.WebGLRenderTarget(1, 1, {
     type: THREE.HalfFloatType,
+    format,
     depthBuffer: false,
     stencilBuffer: false,
     minFilter: THREE.LinearFilter,
     magFilter: THREE.LinearFilter,
   });
-  const pair = (): BufferPair => ({ read: target(), write: target() });
+  const pair = (format?: THREE.PixelFormat): BufferPair => ({
+    read: target(format),
+    write: target(format),
+  });
   const swap = (buffer: BufferPair) => {
     [buffer.read, buffer.write] = [buffer.write, buffer.read];
   };
-  const velocity = pair();
-  const pressure = pair();
+  const velocity = pair(THREE.RGFormat);
+  const pressure = pair(THREE.RedFormat);
   const smoke = pair();
-  const curl = target();
-  const divergence = target();
+  const curl = target(THREE.RedFormat);
+  const divergence = target(THREE.RedFormat);
   const source = target();
   const targets = [
     velocity.read, velocity.write, pressure.read, pressure.write,
     smoke.read, smoke.write, curl, divergence, source,
   ];
   const texelSize = new THREE.Vector2(1, 1);
+  const smokeTexel = new THREE.Vector2(1, 1);
   const scale = new THREE.Vector2(1, 1);
   const strokeStart = new THREE.Vector2();
   const strokeEnd = new THREE.Vector2();
   const motion = new THREE.Vector2();
   const force = new THREE.Vector2();
   let pending = false;
-  let lastSourceUpdate = 0;
+  const IDLE_AFTER = 2;
+  let velocityActive = false;
+  let lastInput = -Infinity;
+  const DRIFT = new THREE.Vector2(0.012, 0);
+  const offset = new THREE.Vector2();
 
   const materials: THREE.ShaderMaterial[] = [];
   const material = (shader: string, uniforms: Record<string, THREE.IUniform>) => {
@@ -102,12 +111,15 @@ export function createFluidSimulation(renderer: THREE.WebGLRenderer) {
     smoke: { value: smoke.read.texture },
     source: { value: source.texture },
     scale: { value: scale },
+    smokeTexel: { value: smokeTexel },
+    drift: { value: DRIFT },
     delta: { value: 0 },
   });
   const ambient = material(sourceShader, {
     time: { value: 0 },
     aspect: { value: 1 },
     horizon: { value: 0.3 },
+    offset: { value: offset },
   });
   const geometry = new THREE.PlaneGeometry(2, 2);
   const quad = new THREE.Mesh(geometry, ambient);
@@ -129,7 +141,6 @@ export function createFluidSimulation(renderer: THREE.WebGLRenderer) {
       renderer.setRenderTarget(buffer);
       renderer.clear();
     }
-    ambient.uniforms.time.value = 0;
     draw(ambient, source);
     transport.uniforms.velocity.value = velocity.read.texture;
     transport.uniforms.smoke.value = source.texture;
@@ -137,8 +148,16 @@ export function createFluidSimulation(renderer: THREE.WebGLRenderer) {
     draw(transport, smoke.read);
     draw(transport, smoke.write);
     renderer.setRenderTarget(null);
-    lastSourceUpdate = 0;
+    velocityActive = false;
+    lastInput = -Infinity;
     cancelInput();
+  };
+  const clearVelocity = () => {
+    for (const buffer of [velocity.read, velocity.write, pressure.read, pressure.write]) {
+      renderer.setRenderTarget(buffer);
+      renderer.clear();
+    }
+    velocityActive = false;
   };
   const resize = (width: number, height: number) => {
     const aspect = width / height;
@@ -155,12 +174,12 @@ export function createFluidSimulation(renderer: THREE.WebGLRenderer) {
       buffer.setSize(simulationWidth, simulationHeight);
     }
     const densityScale = Math.min(1, 640 / Math.max(width, height));
+    const densityWidth = Math.max(1, Math.round(width * densityScale));
+    const densityHeight = Math.max(1, Math.round(height * densityScale));
     for (const buffer of [smoke.read, smoke.write, source]) {
-      buffer.setSize(
-        Math.max(1, Math.round(width * densityScale)),
-        Math.max(1, Math.round(height * densityScale)),
-      );
+      buffer.setSize(densityWidth, densityHeight);
     }
+    smokeTexel.set(1 / densityWidth, 1 / densityHeight);
     texelSize.set(1 / simulationWidth, 1 / simulationHeight);
     scale.set(aspect, 1);
     ambient.uniforms.aspect.value = aspect;
@@ -173,7 +192,7 @@ export function createFluidSimulation(renderer: THREE.WebGLRenderer) {
     motion.y += toY - fromY;
     pending = true;
   };
-  const step = (delta: number) => {
+  const solveVelocity = (delta: number) => {
     advect.uniforms.velocity.value = velocity.read.texture;
     advect.uniforms.field.value = velocity.read.texture;
     advect.uniforms.delta.value = delta;
@@ -189,6 +208,8 @@ export function createFluidSimulation(renderer: THREE.WebGLRenderer) {
 
     divergencePass.uniforms.velocity.value = velocity.read.texture;
     draw(divergencePass, divergence);
+    renderer.setRenderTarget(pressure.read);
+    renderer.clear();
     for (let iteration = 0; iteration < 12; iteration++) {
       pressurePass.uniforms.pressure.value = pressure.read.texture;
       draw(pressurePass, pressure.write);
@@ -198,7 +219,8 @@ export function createFluidSimulation(renderer: THREE.WebGLRenderer) {
     project.uniforms.pressure.value = pressure.read.texture;
     draw(project, velocity.write);
     swap(velocity);
-
+  };
+  const transportSmoke = (delta: number) => {
     transport.uniforms.velocity.value = velocity.read.texture;
     transport.uniforms.smoke.value = smoke.read.texture;
     transport.uniforms.delta.value = delta;
@@ -206,28 +228,31 @@ export function createFluidSimulation(renderer: THREE.WebGLRenderer) {
     swap(smoke);
   };
   const update = (delta: number, elapsed: number) => {
-    if (elapsed - lastSourceUpdate >= 2) {
-      ambient.uniforms.time.value = elapsed;
-      draw(ambient, source);
-      lastSourceUpdate = elapsed;
-    }
+    offset.copy(DRIFT).multiplyScalar(elapsed);
+    draw(ambient, source);
     if (pending) {
       force.copy(motion)
-        .multiplyScalar(0.45 / Math.max(delta, 1 / 60))
-        .clampLength(0, 2.0);
+        .multiplyScalar(0.35 / Math.max(delta, 1 / 240))
+        .clampLength(0, 1.0);
       splat.uniforms.velocity.value = velocity.read.texture;
       draw(splat, velocity.write);
       swap(velocity);
       cancelInput();
+      velocityActive = true;
+      lastInput = elapsed;
     }
-    const substeps = Math.max(1, Math.ceil(delta * 60));
-    for (let i = 0; i < substeps; i++) step(delta / substeps);
+    if (velocityActive && elapsed - lastInput > IDLE_AFTER) clearVelocity();
+    if (velocityActive) solveVelocity(delta);
+    transportSmoke(delta);
     renderer.setRenderTarget(null);
   };
 
   return {
     get texture() {
       return smoke.read.texture;
+    },
+    get active() {
+      return velocityActive || pending;
     },
     resize,
     reset,

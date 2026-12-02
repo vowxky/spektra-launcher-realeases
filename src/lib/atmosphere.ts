@@ -22,6 +22,7 @@ export function createAtmosphere(host: HTMLElement): () => void {
       time: { value: 0 },
       aspect: { value: 1 },
       horizon: { value: 0.3 },
+      offset: { value: new THREE.Vector2() },
       smoke: { value: fluid?.texture ?? null },
     },
     transparent: true,
@@ -62,12 +63,12 @@ export function createAtmosphere(host: HTMLElement): () => void {
     render();
   };
   const tick = (now: number) => {
-    if (document.hidden || now - previous < 1000 / 30) return;
+    if (document.hidden || !fluid) return;
+    if (!fluid.active && now - previous < 1000 / 60 - 2) return;
     const delta = Math.min((now - previous) / 1000, 0.05);
     previous = now;
     const elapsed = (now - start) / 1000;
-    fluid?.update(delta, elapsed);
-    material.uniforms.time.value = elapsed;
+    fluid.update(delta, elapsed);
     render();
   };
   const updateMotion = () => {

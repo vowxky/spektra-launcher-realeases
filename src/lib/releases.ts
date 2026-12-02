@@ -3,7 +3,7 @@ export const RELEASES_PAGE = `${REPOSITORY_URL}/releases/latest`;
 export const RELEASE_API = `https://api.github.com/repos/${REPOSITORY}/releases/latest`;
 export const REFRESH_INTERVAL = 5 * 60 * 1000;
 export type System = 'windows' | 'macos' | 'linux';
-export type Format = 'appimage' | 'deb' | 'rpm';
+export type Format = 'appimage' | 'deb';
 export type Asset = { name: string; url: string };
 export type Release = {
   version: string;
@@ -83,7 +83,6 @@ export function getDownloads(release: Release | null) {
     linux: {
       appimage: pick('.appimage'),
       deb: pick('.deb'),
-      rpm: pick('.rpm'),
     },
   };
 }

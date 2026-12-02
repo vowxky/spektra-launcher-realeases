@@ -10,7 +10,7 @@ void main() {
   vec2 relative = (vUv - start) * scale;
   float progress = clamp(dot(relative, segment) / max(dot(segment, segment), 0.000001), 0.0, 1.0);
   vec2 offset = relative - segment * progress;
-  float influence = exp(-dot(offset, offset) / 0.003);
+  float influence = exp(-dot(offset, offset) / 0.0018);
   vec2 flow = texture2D(velocity, vUv).rg;
   gl_FragColor = vec4(mix(flow, force, influence * 0.7), 0.0, 1.0);
 }
