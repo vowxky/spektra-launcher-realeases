@@ -1,0 +1,234 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version tag (e.g. v2.1.5)
+        required: true
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  RUSTFLAGS: -Awarnings
+  CARGO_TERM_QUIET: 'true'
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows
+            os: windows-latest
+            formats: nsis
+          - name: linux
+            os: ubuntu-22.04
+            formats: deb,appimage
+          - name: macos
+            os: macos-latest
+            formats: app,dmg
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ref: ${{ inputs.tag }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: app
+          persist-credentials: false
+
+      - name: Check version
+        shell: bash
+        working-directory: app
+        run: |
+          a=$(grep -m1 '^version' core/Cargo.toml | cut -d'"' -f2)
+          b=$(grep -m1 '^version' slint/Cargo.toml | cut -d'"' -f2)
+          if [ "$a" != "$b" ] || [ "${{ inputs.tag }}" != "v$b" ]; then
+            echo "::error::Version mismatch"
+            exit 1
+          fi
+          echo "VERSION=$b" >> "$GITHUB_ENV"
+
+      - name: System dependencies
+        if: matrix.name == 'linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev libasound2-dev libxkbcommon-dev libdbus-1-dev libfontconfig1-dev patchelf file >/dev/null
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.name == 'macos' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-packager@0.11.8
+
+      - name: Build
+        if: matrix.name != 'macos'
+        working-directory: app/slint
+        run: cargo build --release
+
+      - name: Build (universal)
+        if: matrix.name == 'macos'
+        working-directory: app/slint
+        run: |
+          cargo build --release --target aarch64-apple-darwin --target x86_64-apple-darwin
+          mkdir -p target/universal-apple-darwin/release
+          lipo -create -output target/universal-apple-darwin/release/Spektra-Launcher \
+            target/aarch64-apple-darwin/release/Spektra-Launcher \
+            target/x86_64-apple-darwin/release/Spektra-Launcher
+
+      - name: Package
+        shell: bash
+        working-directory: app/slint
+        run: |
+          if [ "${{ matrix.name }}" = macos ]; then
+            cargo packager --release -f ${{ matrix.formats }} --target universal-apple-darwin >/dev/null
+            tar -czf target/packager/Spektra-Launcher.app.tar.gz -C target/packager Spektra-Launcher.app
+          else
+            if [ "${{ matrix.name }}" = linux ]; then
+              tools="$HOME/.cache/.cargo-packager/AppImage"
+              mkdir -p "$tools"
+              curl -fsSL -o "$tools/AppRun-x86_64" \
+                https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+              chmod 755 "$tools/AppRun-x86_64"
+            fi
+            cargo packager --release -f ${{ matrix.formats }} >/dev/null
+          fi
+
+      - name: Bundle WebKit helpers
+        if: matrix.name == 'linux'
+        shell: bash
+        working-directory: app/slint/target/packager
+        run: |
+          set -euo pipefail
+          img=$(ls *.AppImage)
+          chmod +x "$img"
+          ./"$img" --appimage-extract >/dev/null
+          src=/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1
+          mkdir -p squashfs-root/usr/lib/x86_64-linux-gnu
+          cp -a "$src" squashfs-root/usr/lib/x86_64-linux-gnu/
+          lib=$(find squashfs-root/usr/lib -maxdepth 1 -name 'libwebkit2gtk-4.1.so*' -type f | head -1)
+          if ! grep -qa "$src" "$lib"; then
+            echo "::error::WebKit path not found"
+            exit 1
+          fi
+          sed -i "s|$src|././/lib/x86_64-linux-gnu/webkit2gtk-4.1|g" "$lib"
+          curl -fsSL -o appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          rm "$img"
+          chmod -R a+rX squashfs-root
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool --no-appstream squashfs-root "$img" >/dev/null 2>&1
+          rm -rf squashfs-root appimagetool
+
+      - name: Sign
+        shell: bash
+        working-directory: app/slint/target/packager
+        env:
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$CARGO_PACKAGER_SIGN_PRIVATE_KEY" ]; then
+            echo "::error::Missing signing key"
+            exit 1
+          fi
+          shopt -s nullglob
+          for f in *-setup.exe *.AppImage *.deb *.app.tar.gz; do
+            cargo packager signer sign "$f" >/dev/null
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.name }}
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            app/slint/target/packager/*.exe
+            app/slint/target/packager/*.deb
+            app/slint/target/packager/*.AppImage
+            app/slint/target/packager/*.dmg
+            app/slint/target/packager/*.app.tar.gz
+            app/slint/target/packager/*.sig
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: build-*
+          merge-multiple: true
+
+      - name: Check files
+        shell: bash
+        working-directory: dist
+        run: |
+          tag="${{ inputs.tag }}"
+          echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
+          for pat in '*-setup.exe' '*.AppImage' '*.deb' '*.app.tar.gz' '*.dmg'; do
+            n=$(compgen -G "$pat" | wc -l)
+            if [ "$n" != 1 ]; then
+              echo "::error::Expected 1 $pat, found $n"
+              exit 1
+            fi
+            if [ "$pat" != '*.dmg' ] && [ ! -f "$(compgen -G "$pat").sig" ]; then
+              echo "::error::Missing signature for $pat"
+              exit 1
+            fi
+          done
+
+      - name: latest.json
+        working-directory: dist
+        run: |
+          python3 - <<'PY'
+          import datetime, glob, json, os
+          version = os.environ["VERSION"]
+          base = f"https://github.com/${{ github.repository }}/releases/download/v{version}"
+          def entry(pattern):
+              name = glob.glob(pattern)[0]
+              with open(name + ".sig") as f:
+                  return {"signature": f.read().strip(), "url": f"{base}/{name}"}
+          mac = entry("*.app.tar.gz")
+          manifest = {
+              "version": version,
+              "notes": f"Spektra Launcher v{version}",
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": {
+                  "windows-x86_64": entry("*-setup.exe"),
+                  "linux-x86_64": entry("*.AppImage"),
+                  "linux-x86_64-deb": entry("*.deb"),
+                  "darwin-aarch64": mac,
+                  "darwin-x86_64": mac,
+              },
+          }
+          with open("latest.json", "w") as f:
+              json.dump(manifest, f, indent=2)
+          PY
+
+      - name: Draft release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          tag="v$VERSION"
+          if gh release view "$tag" --repo "$REPO" --json isDraft -q .isDraft 2>/dev/null | grep -q false; then
+            echo "::error::$tag is already published"
+            exit 1
+          fi
+          gh release view "$tag" --repo "$REPO" >/dev/null 2>&1 \
+            || gh release create "$tag" --repo "$REPO" --target main --draft \
+                 --title "$tag" --notes "Spektra Launcher $tag"
+          gh release upload "$tag" --repo "$REPO" --clobber \
+            *-setup.exe *-setup.exe.sig *.AppImage *.AppImage.sig *.deb *.deb.sig \
+            *.app.tar.gz *.app.tar.gz.sig *.dmg latest.json
